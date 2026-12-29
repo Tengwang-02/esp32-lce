@@ -11,6 +11,7 @@ LCE 人工肌肉上位机
 import sys
 import csv
 import time
+import math
 from collections import deque
 from datetime import datetime
 
@@ -34,9 +35,12 @@ def parse_frame(line: str):
         k, v = kv.split(":", 1)
         k = k.strip().upper()
         try:
-            out[k] = float(v)
+            val = float(v)
         except ValueError:
             return None
+        if not math.isfinite(val):
+            return None
+        out[k] = val
     # 必需字段
     if not all(k in out for k in ("T", "E", "D", "I", "TS")):
         return None
@@ -49,11 +53,15 @@ class SerialWorker(QtCore.QObject):
     error = QtCore.pyqtSignal(str)
     connected = QtCore.pyqtSignal(bool)
 
+    POLL_INTERVAL_MS = 10
+    MAX_LINE_BYTES = 512
+    FRAME_PERIOD_US = 1_000_000 / 200  # 与固件 CTRL_HZ=200 保持一致
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._ser = None
-        self._running = False
-        self._lock = QtCore.QMutex()
+        self._timer = None
+        self._buf = bytearray()
         self.rx_bytes = 0
         self.rx_frames = 0
         self.bad_frames = 0
@@ -65,22 +73,83 @@ class SerialWorker(QtCore.QObject):
         self.close_port()
         try:
             self._ser = serial.Serial(port, baud, timeout=0.05)
-            self._running = True
-            self.connected.emit(True)
         except Exception as e:
             self.error.emit(f"打开串口失败: {e}")
             self.connected.emit(False)
+            return
+        self._ser.timeout = 0  # 非阻塞读，由 QTimer 轮询
+        self._buf = bytearray()
+        self.last_ts = None
+        # 必须使用工作线程事件循环里的定时器；原先的阻塞读循环会饿死
+        # open_port/close_port/send 这些排队槽函数，导致串口永远打不开。
+        self._timer = QtCore.QTimer(self)
+        self._timer.setInterval(self.POLL_INTERVAL_MS)
+        self._timer.timeout.connect(self._poll)
+        self._timer.start()
+        self.connected.emit(True)
 
     @QtCore.pyqtSlot()
     def close_port(self):
-        self._running = False
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer.deleteLater()
+            self._timer = None
         if self._ser:
             try:
                 self._ser.close()
             except Exception:
                 pass
             self._ser = None
+        self._buf = bytearray()
+        self.last_ts = None
         self.connected.emit(False)
+
+    @QtCore.pyqtSlot()
+    def _poll(self):
+        ser = self._ser
+        if ser is None or not ser.is_open:
+            return
+        try:
+            chunk = ser.read(4096)
+        except Exception as e:
+            self.error.emit(f"读取失败: {e}")
+            self.close_port()
+            return
+        if not chunk:
+            return
+        self.rx_bytes += len(chunk)
+        self._buf.extend(chunk)
+        while True:
+            idx = self._buf.find(b"\n")
+            if idx < 0:
+                break
+            line = bytes(self._buf[:idx])
+            del self._buf[: idx + 1]
+            self._handle_line(line)
+        if len(self._buf) > self.MAX_LINE_BYTES:
+            # 长时间没有换行符：丢弃残帧，等待下次重新同步
+            self._buf = bytearray()
+            self.bad_frames += 1
+
+    def _handle_line(self, line: bytes):
+        text = line.decode("utf-8", errors="ignore").strip()
+        if not text:
+            return
+        d = parse_frame(text)
+        if d is None:
+            self.bad_frames += 1
+            return
+        self.rx_frames += 1
+        ts = d["TS"]
+        if self.last_ts is not None:
+            dt = ts - self.last_ts
+            if dt < 0:
+                # 设备重启后时间戳回退：重建基准，不当作丢拍
+                self.last_ts = None
+            elif dt > 1.5 * self.FRAME_PERIOD_US:
+                self.gap_count += max(0, int(round(dt / self.FRAME_PERIOD_US)) - 1)
+        self.last_ts = ts
+        self.sample.emit(d)
 
     @QtCore.pyqtSlot(bytes)
     def send(self, data: bytes):
@@ -89,46 +158,6 @@ class SerialWorker(QtCore.QObject):
                 self._ser.write(data)
             except Exception as e:
                 self.error.emit(f"发送失败: {e}")
-
-    @QtCore.pyqtSlot()
-    def run(self):
-        buf = b""
-        while self._running:
-            if not self._ser or not self._ser.is_open:
-                QtCore.QThread.msleep(50)
-                continue
-            try:
-                chunk = self._ser.read(256)
-            except Exception as e:
-                self.error.emit(f"读取失败: {e}")
-                self._running = False
-                break
-            if not chunk:
-                continue
-            self.rx_bytes += len(chunk)
-            buf += chunk
-            # 按行切分
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
-                try:
-                    text = line.decode("utf-8", errors="ignore")
-                except Exception:
-                    self.bad_frames += 1
-                    continue
-                d = parse_frame(text)
-                if d is None:
-                    if text.strip():
-                        self.bad_frames += 1
-                    continue
-                self.rx_frames += 1
-                # 丢包检测（按设备时间戳步进）
-                if self.last_ts is not None:
-                    dt = d["TS"] - self.last_ts
-                    if dt > 8000:  # >8ms 认为丢拍（200Hz=5ms）
-                        self.gap_count += int(dt // 5000) - 1
-                self.last_ts = d["TS"]
-                self.sample.emit(d)
-        self.connected.emit(False)
 
 
 # ---------------- 主窗口 ----------------
@@ -146,6 +175,7 @@ class MonitorWindow(QtWidgets.QMainWindow):
 
         # 数据缓冲
         self.t0 = None
+        self._last_ts_us = None
         self.buf_t = deque(maxlen=self.MAX_POINTS)
         self.buf_T = deque(maxlen=self.MAX_POINTS)
         self.buf_E = deque(maxlen=self.MAX_POINTS)
@@ -267,7 +297,6 @@ class MonitorWindow(QtWidgets.QMainWindow):
         self.thread = QtCore.QThread(self)
         self.worker = SerialWorker()
         self.worker.moveToThread(self.thread)
-        self.thread.started.connect(self.worker.run)
 
         self.request_open.connect(self.worker.open_port)
         self.request_close.connect(self.worker.close_port)
@@ -293,6 +322,14 @@ class MonitorWindow(QtWidgets.QMainWindow):
     def on_connected(self, ok: bool):
         self.btn_connect.setText("断开" if ok else "连接")
         self.lbl_stat.setText("已连接" if ok else "未连接")
+        if ok:
+            self._reset_buffers()
+
+    def _reset_buffers(self):
+        for buf in (self.buf_t, self.buf_T, self.buf_E, self.buf_D, self.buf_I):
+            buf.clear()
+        self.t0 = None
+        self._last_ts_us = None
 
     def on_error(self, msg: str):
         self.status.showMessage(msg, 3000)
@@ -309,8 +346,11 @@ class MonitorWindow(QtWidgets.QMainWindow):
     # ---------- 数据 ----------
     def on_sample(self, d: dict):
         ts_us = d["TS"]
-        if self.t0 is None:
+        if self.t0 is None or (self._last_ts_us is not None and ts_us < self._last_ts_us):
+            # 首次连接或设备中途重启：重建时间基准并清空旧曲线
+            self._reset_buffers()
             self.t0 = ts_us
+        self._last_ts_us = ts_us
         t = (ts_us - self.t0) / 1e6  # 秒
 
         self.buf_t.append(t)
@@ -371,9 +411,13 @@ class MonitorWindow(QtWidgets.QMainWindow):
 
     def closeEvent(self, ev):
         self._close_csv()
-        self.request_close.emit()
-        self.thread.quit()
-        self.thread.wait(2000)
+        if self.thread.isRunning():
+            # 同步等待工作线程关闭串口/定时器，避免排队事件在 quit() 后被丢弃
+            QtCore.QMetaObject.invokeMethod(
+                self.worker, "close_port", QtCore.Qt.BlockingQueuedConnection
+            )
+            self.thread.quit()
+            self.thread.wait(2000)
         super().closeEvent(ev)
 
 
