@@ -8,5 +8,6 @@ typedef struct {
     float kp, ki, kd;
 } ctrl_state_t;
 
-void control_init(void);
+/* 复位控制器状态；t_ref_c 默认 0（不加热），等待上位机 SET */
+void control_init(ctrl_state_t *c);
 void control_step(const lce_state_t *s, float dt_s, ctrl_state_t *c);

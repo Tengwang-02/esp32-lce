@@ -2,6 +2,7 @@
 #include "control.h"
 #include "board_config.h"
 #include <math.h>
+#include <stddef.h>
 
 static float s_ff_table_t[6] = {30, 50, 70, 85, 95, 100};
 static float s_ff_table_d[6] = {0.15f, 0.30f, 0.50f, 0.65f, 0.80f, 0.90f};
@@ -28,7 +29,15 @@ static void schedule_gains(float t, ctrl_state_t *c) {
     c->kd = 0.0f;   /* 热系统惯性大，D 项易放大噪声，默认关 */
 }
 
-void control_init(void) { }
+void control_init(ctrl_state_t *c) {
+    if (c == NULL) return;
+    c->t_ref_c = 0.0f;   /* 收到 SET 之前不加热：0°C 低于标定量程，输出保持为 0 */
+    c->duty = 0.0f;
+    c->i_term = 0.0f;
+    c->kp = 0.0f;
+    c->ki = 0.0f;
+    c->kd = 0.0f;
+}
 
 void control_step(const lce_state_t *s, float dt_s, ctrl_state_t *c) {
     if (!s->valid) { c->duty = 0.0f; return; }
