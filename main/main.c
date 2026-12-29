@@ -13,7 +13,7 @@
 #include "comm.h"
 
 /* 在 main.c 中定义 */
-StreamBufferHandle_t g_sample_stream;
+MessageBufferHandle_t g_sample_stream;
 volatile bool g_estop = false;
 
 static const char *TAG = "app";
@@ -96,7 +96,7 @@ static void control_task(void *arg) {
             .duty = applied, .current_a = current_a,
             .ts_us = esp_timer_get_time()
         };
-        xStreamBufferSend(g_sample_stream, &g_last_sample, sizeof(sample_t), 0);
+        xMessageBufferSend(g_sample_stream, &g_last_sample, sizeof(sample_t), 0);
 
     wait:
         next += period;
@@ -110,7 +110,7 @@ static void control_task(void *arg) {
 static void comm_task(void *arg) {
     while (1) {
         sample_t s;
-        if (xStreamBufferReceive(g_sample_stream, &s, sizeof(s), pdMS_TO_TICKS(100)) == sizeof(s)) {
+        if (xMessageBufferReceive(g_sample_stream, &s, sizeof(s), pdMS_TO_TICKS(100)) == sizeof(s)) {
             comm_send_sample(&s);   /* 串口协议/CSV 流 */
         }
         comm_poll_rx(&g_ctrl, &g_estop);  /* 接收上位机设定值/急停 */
@@ -132,7 +132,7 @@ void app_main(void) {
     lce_sense_init();
     control_init(&g_ctrl);
 
-    g_sample_stream = xStreamBufferCreate(64 * sizeof(sample_t), sizeof(sample_t));
+    g_sample_stream = xMessageBufferCreate(64 * sizeof(sample_t));
     if (g_sample_stream == NULL) {
         ESP_LOGE(TAG, "create sample stream failed");
         pwm_set(0.0f);
