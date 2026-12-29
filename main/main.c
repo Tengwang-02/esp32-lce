@@ -114,7 +114,7 @@ void app_main(void) {
     control_init();
 
     g_sample_stream = xStreamBufferCreate(64 * sizeof(sample_t), sizeof(sample_t));
-    comm_init();
+    ESP_ERROR_CHECK(comm_init());
 
     xTaskCreatePinnedToCore(control_task, "ctrl", 4096, NULL, 20, NULL, 1);
     xTaskCreatePinnedToCore(comm_task,    "comm", 4096, NULL, 10, NULL, 0);
