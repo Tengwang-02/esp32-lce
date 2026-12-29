@@ -10,7 +10,6 @@ LCE 人工肌肉上位机
 
 import sys
 import csv
-import time
 import math
 from collections import deque
 from datetime import datetime
